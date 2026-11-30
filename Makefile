@@ -1,7 +1,7 @@
 CC = gcc
 CFLAGS = -Wall -Wextra -pthread -O2
 TARGET = proxy
-SRCS = proxy.c http_parser.c
+SRCS = proxy.c http_parser.c cache.c
 OBJS = $(SRCS:.c=.o)
 
 all: $(TARGET)
