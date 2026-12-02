@@ -39,6 +39,9 @@ void cache_destroy(cache_t *cache);
 // Возвращает запись с увеличенным refcount.
 cache_entry_t *cache_get_or_create(cache_t *cache, const char *url, int *is_creator);
 
+// Дополнительное увеличение счетчика ссылок (например, при передаче в поток-загрузчик)
+void cache_entry_acquire(cache_entry_t *entry);
+
 // Добавление данных в запись (вызывается загрузчиком) и пробуждение читателей
 int cache_entry_append(cache_entry_t *entry, const char *buf, size_t len);
 

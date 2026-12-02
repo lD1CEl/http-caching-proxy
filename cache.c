@@ -108,6 +108,13 @@ cache_entry_t *cache_get_or_create(cache_t *cache, const char *url, int *is_crea
     return new_entry;
 }
 
+void cache_entry_acquire(cache_entry_t *entry) {
+    if (!entry) return;
+    pthread_mutex_lock(&entry->mutex);
+    entry->refcount++;
+    pthread_mutex_unlock(&entry->mutex);
+}
+
 int cache_entry_append(cache_entry_t *entry, const char *buf, size_t len) {
     if (!entry || len == 0) return 0;
 
