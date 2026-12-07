@@ -108,6 +108,34 @@ cache_entry_t *cache_get_or_create(cache_t *cache, const char *url, int *is_crea
     return new_entry;
 }
 
+void cache_remove(cache_t *cache, cache_entry_t *entry) {
+    if (!cache || !entry) return;
+
+    unsigned long idx = hash_url(entry->url);
+    pthread_mutex_lock(&cache->locks[idx]);
+
+    cache_entry_t *prev = NULL;
+    cache_entry_t *curr = cache->buckets[idx];
+    int removed = 0;
+    while (curr) {
+        if (curr == entry) {
+            if (prev) prev->next = curr->next;
+            else cache->buckets[idx] = curr->next;
+            curr->next = NULL;
+            removed = 1;
+            break;
+        }
+        prev = curr;
+        curr = curr->next;
+    }
+
+    pthread_mutex_unlock(&cache->locks[idx]);
+
+    if (removed) {
+        cache_entry_release(entry);
+    }
+}
+
 void cache_entry_acquire(cache_entry_t *entry) {
     if (!entry) return;
     pthread_mutex_lock(&entry->mutex);

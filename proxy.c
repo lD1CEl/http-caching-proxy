@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -16,8 +17,43 @@
 #include "cache.h"
 
 #define BUFFER_SIZE 8192
+#define SOCKET_TIMEOUT_SEC 30
+#define MAX_RESP_HEADER_BUF 65536
 
 static cache_t *global_cache = NULL;
+static volatile sig_atomic_t keep_running = 1;
+
+static pthread_mutex_t active_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t active_cond = PTHREAD_COND_INITIALIZER;
+static size_t active_threads = 0;
+
+static void active_thread_inc(void) {
+    pthread_mutex_lock(&active_mtx);
+    active_threads++;
+    pthread_mutex_unlock(&active_mtx);
+}
+
+static void active_thread_dec(void) {
+    pthread_mutex_lock(&active_mtx);
+    active_threads--;
+    if (active_threads == 0) {
+        pthread_cond_broadcast(&active_cond);
+    }
+    pthread_mutex_unlock(&active_mtx);
+}
+
+static void handle_shutdown_signal(int sig) {
+    (void)sig;
+    keep_running = 0;
+}
+
+static void set_socket_timeouts(int fd, int sec) {
+    struct timeval tv;
+    tv.tv_sec = sec;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
 
 typedef struct {
     cache_entry_t *entry;
@@ -62,6 +98,8 @@ static int connect_to_host(const char *host, int port) {
         sfd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (sfd < 0) continue;
 
+        set_socket_timeouts(sfd, SOCKET_TIMEOUT_SEC);
+
         if (connect(sfd, rp->ai_addr, rp->ai_addrlen) == 0) {
             break;
         }
@@ -74,35 +112,42 @@ static int connect_to_host(const char *host, int port) {
     return sfd;
 }
 
-// Отдельный поток-загрузчик: скачивает ответ с целевого сервера в запись кэша
-static void *downloader_thread(void *arg) {
-    pthread_detach(pthread_self());
-
-    downloader_arg_t *dl = (downloader_arg_t *)arg;
+static void downloader_work(downloader_arg_t *dl) {
     cache_entry_t *entry = dl->entry;
 
     int server_fd = connect_to_host(dl->host, dl->port);
     if (server_fd < 0) {
+        cache_remove(global_cache, entry);
         cache_entry_finish(entry, CACHE_ERROR);
         cache_entry_release(entry);
         free(dl->upstream_req);
         free(dl);
-        return NULL;
+        return;
     }
 
     if (send_all(server_fd, dl->upstream_req, strlen(dl->upstream_req)) < 0) {
         close(server_fd);
+        cache_remove(global_cache, entry);
         cache_entry_finish(entry, CACHE_ERROR);
         cache_entry_release(entry);
         free(dl->upstream_req);
         free(dl);
-        return NULL;
+        return;
     }
 
     free(dl->upstream_req);
     dl->upstream_req = NULL;
 
     char buffer[BUFFER_SIZE];
+    char hdr_buf[MAX_RESP_HEADER_BUF];
+    size_t hdr_accum = 0;
+    int status_checked = 0;
+    int headers_parsed = 0;
+    int is_cacheable = 1;
+    int http_status = 0;
+    long long content_length = -1;
+    size_t headers_len = 0;
+
     size_t total_downloaded = 0;
     cache_status_t final_status = CACHE_COMPLETE;
 
@@ -114,12 +159,59 @@ static void *downloader_thread(void *arg) {
             break;
         }
         if (n == 0) {
-            // EOF от сервера
-            if (total_downloaded == 0) {
-                final_status = CACHE_ERROR;
-            }
             break;
         }
+
+        if (!headers_parsed && hdr_accum < sizeof(hdr_buf) - 1) {
+            size_t avail = sizeof(hdr_buf) - 1 - hdr_accum;
+            size_t copy_len = (size_t)n < avail ? (size_t)n : avail;
+            memcpy(hdr_buf + hdr_accum, buffer, copy_len);
+            hdr_accum += copy_len;
+            hdr_buf[hdr_accum] = '\0';
+
+            if (!status_checked) {
+                char *line_end = strstr(hdr_buf, "\r\n");
+                if (!line_end) line_end = strchr(hdr_buf, '\n');
+                if (line_end) {
+                    status_checked = 1;
+                    int major = 0, minor = 0, code = 0;
+                    if (sscanf(hdr_buf, "HTTP/%d.%d %d", &major, &minor, &code) == 3) {
+                        http_status = code;
+                    }
+                    if (http_status != 200) {
+                        is_cacheable = 0;
+                        cache_remove(global_cache, entry);
+                    }
+                }
+            }
+
+            size_t sep_len = 4;
+            char *hdr_end = strstr(hdr_buf, "\r\n\r\n");
+            if (!hdr_end) {
+                hdr_end = strstr(hdr_buf, "\n\n");
+                sep_len = 2;
+            }
+            if (hdr_end) {
+                headers_parsed = 1;
+                headers_len = (size_t)(hdr_end - hdr_buf) + sep_len;
+
+                char saved = *hdr_end;
+                *hdr_end = '\0';
+                char *cl_line = strcasestr(hdr_buf, "\nContent-Length:");
+                if (cl_line) {
+                    long long cl = -1;
+                    if (sscanf(cl_line + 1, "%*[^:]: %lld", &cl) == 1 && cl >= 0) {
+                        content_length = cl;
+                    }
+                }
+                *hdr_end = saved;
+            } else if (hdr_accum == sizeof(hdr_buf) - 1) {
+                status_checked = 1;
+                is_cacheable = 0;
+                cache_remove(global_cache, entry);
+            }
+        }
+
         if (cache_entry_append(entry, buffer, (size_t)n) != 0) {
             final_status = CACHE_ERROR;
             break;
@@ -128,30 +220,48 @@ static void *downloader_thread(void *arg) {
     }
 
     close(server_fd);
+
+    if (total_downloaded == 0 || (!headers_parsed && hdr_accum < sizeof(hdr_buf) - 1)) {
+        final_status = CACHE_ERROR;
+    } else if (headers_parsed && content_length >= 0) {
+        size_t body_len = total_downloaded - headers_len;
+        if (body_len < (size_t)content_length) {
+            fprintf(stderr, "[Downloader] Premature EOF for %s: got %zu of %lld body bytes\n",
+                    entry->url, body_len, content_length);
+            final_status = CACHE_ERROR;
+        }
+    }
+
+    if (final_status == CACHE_ERROR || !is_cacheable) {
+        cache_remove(global_cache, entry);
+    }
+
     cache_entry_finish(entry, final_status);
-    printf("[Downloader] Finished %s (%zu bytes, status=%s)\n",
-           entry->url, total_downloaded,
-           final_status == CACHE_COMPLETE ? "COMPLETE" : "ERROR");
+    printf("[Downloader] Finished %s (HTTP %d, %zu bytes, status=%s, cached=%s)\n",
+           entry->url, http_status, total_downloaded,
+           final_status == CACHE_COMPLETE ? "COMPLETE" : "ERROR",
+           (final_status == CACHE_COMPLETE && is_cacheable) ? "YES" : "NO");
+    fflush(stdout);
 
     cache_entry_release(entry);
     free(dl);
+}
+
+// Отдельный поток-загрузчик: скачивает ответ с целевого сервера в запись кэша
+static void *downloader_thread(void *arg) {
+    pthread_detach(pthread_self());
+    downloader_work((downloader_arg_t *)arg);
+    active_thread_dec();
     return NULL;
 }
 
-// Поток обработки одного клиента (читает данные из кэша по мере их появления)
-static void *client_thread(void *arg) {
-    pthread_detach(pthread_self());
-
-    int client_fd = *(int *)arg;
-    free(arg);
-
+static void client_work(int client_fd) {
     char *req_buf = NULL;
     size_t req_len = 0;
 
     // 1. Читаем HTTP-запрос от клиента
     if (read_http_request(client_fd, &req_buf, &req_len) != 0) {
-        close(client_fd);
-        return NULL;
+        return;
     }
 
     // 2. Парсим HTTP-запрос
@@ -160,8 +270,7 @@ static void *client_thread(void *arg) {
         const char *bad_req = "HTTP/1.0 400 Bad Request\r\nConnection: close\r\n\r\n";
         send_all(client_fd, bad_req, strlen(bad_req));
         free(req_buf);
-        close(client_fd);
-        return NULL;
+        return;
     }
     free(req_buf);
 
@@ -169,8 +278,7 @@ static void *client_thread(void *arg) {
         const char *not_impl = "HTTP/1.0 501 Not Implemented\r\nConnection: close\r\n\r\n";
         send_all(client_fd, not_impl, strlen(not_impl));
         free_http_request(&req);
-        close(client_fd);
-        return NULL;
+        return;
     }
 
     // 3. Формируем нормализованный ключ кэша
@@ -183,11 +291,11 @@ static void *client_thread(void *arg) {
         const char *err_resp = "HTTP/1.0 500 Internal Server Error\r\nConnection: close\r\n\r\n";
         send_all(client_fd, err_resp, strlen(err_resp));
         free_http_request(&req);
-        close(client_fd);
-        return NULL;
+        return;
     }
 
     printf("[Proxy] [%s] %s\n", is_creator ? "MISS" : "HIT", cache_key);
+    fflush(stdout);
 
     // 4. При промахе кэша запускаем отдельный поток-загрузчик
     if (is_creator) {
@@ -196,6 +304,7 @@ static void *client_thread(void *arg) {
         if (!upstream_req || !dl) {
             free(upstream_req);
             free(dl);
+            cache_remove(global_cache, entry);
             cache_entry_finish(entry, CACHE_ERROR);
         } else {
             dl->entry = entry;
@@ -205,10 +314,13 @@ static void *client_thread(void *arg) {
 
             // Увеличиваем refcount для потока-загрузчика
             cache_entry_acquire(entry);
+            active_thread_inc();
 
             pthread_t dl_tid;
             if (pthread_create(&dl_tid, NULL, downloader_thread, dl) != 0) {
                 perror("pthread_create downloader");
+                active_thread_dec();
+                cache_remove(global_cache, entry);
                 cache_entry_finish(entry, CACHE_ERROR);
                 cache_entry_release(entry);
                 free(upstream_req);
@@ -241,7 +353,19 @@ static void *client_thread(void *arg) {
     }
 
     cache_entry_release(entry);
+}
+
+// Поток обработки одного клиента (читает данные из кэша по мере их появления)
+static void *client_thread(void *arg) {
+    pthread_detach(pthread_self());
+
+    int client_fd = *(int *)arg;
+    free(arg);
+
+    set_socket_timeouts(client_fd, SOCKET_TIMEOUT_SEC);
+    client_work(client_fd);
     close(client_fd);
+    active_thread_dec();
     return NULL;
 }
 
@@ -256,6 +380,14 @@ int main(int argc, char *argv[]) {
     }
 
     signal(SIGPIPE, SIG_IGN);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_shutdown_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // без SA_RESTART, чтобы accept() прерывался с EINTR
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
     global_cache = cache_create();
     if (!global_cache) {
@@ -302,7 +434,7 @@ int main(int argc, char *argv[]) {
     printf("==========================================\n");
     fflush(stdout);
 
-    while (1) {
+    while (keep_running) {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
@@ -319,15 +451,27 @@ int main(int argc, char *argv[]) {
         }
         *arg = client_fd;
 
+        active_thread_inc();
         pthread_t tid;
         if (pthread_create(&tid, NULL, client_thread, arg) != 0) {
             perror("pthread_create");
+            active_thread_dec();
             free(arg);
             close(client_fd);
         }
     }
 
+    printf("\n[Proxy] Завершение работы, ожидание активных потоков...\n");
+    fflush(stdout);
     close(listen_fd);
+
+    pthread_mutex_lock(&active_mtx);
+    while (active_threads > 0) {
+        pthread_cond_wait(&active_cond, &active_mtx);
+    }
+    pthread_mutex_unlock(&active_mtx);
+
     cache_destroy(global_cache);
+    printf("[Proxy] Сервер корректно остановлен.\n");
     return 0;
 }

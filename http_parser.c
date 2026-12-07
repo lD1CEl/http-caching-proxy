@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "http_parser.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,7 +32,12 @@ int read_http_request(int fd, char **out_buf, size_t *out_len) {
         }
 
         ssize_t n = read(fd, buf + total, CHUNK_SIZE);
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return -1;
+        }
+        if (n == 0) {
             free(buf);
             return -1;
         }
