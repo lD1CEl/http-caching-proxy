@@ -39,6 +39,10 @@ void cache_destroy(cache_t *cache);
 // Возвращает запись с увеличенным refcount.
 cache_entry_t *cache_get_or_create(cache_t *cache, const char *url, int *is_creator);
 
+// Отвязывает конкретную запись из хэш-таблицы кэша (уменьшая refcount кэша на 1).
+// Активные читатели и загрузчик продолжают безопасно работать с записью до обнуления refcount.
+void cache_remove(cache_t *cache, cache_entry_t *entry);
+
 // Дополнительное увеличение счетчика ссылок (например, при передаче в поток-загрузчик)
 void cache_entry_acquire(cache_entry_t *entry);
 

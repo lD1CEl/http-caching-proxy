@@ -134,10 +134,54 @@ static void test_error_status(void) {
     printf("  PASS\n");
 }
 
+static void test_remove_while_reading(void) {
+    printf("[Test 4] cache_remove unlinks from hash table while active reader finishes...\n");
+    cache_t *c = cache_create();
+    int is_creator = 0;
+    cache_entry_t *e1 = cache_get_or_create(c, "http://example.com/404", &is_creator);
+    assert(e1 != NULL && is_creator == 1);
+
+    int is_creator2 = 1;
+    cache_entry_t *e_reader = cache_get_or_create(c, "http://example.com/404", &is_creator2);
+    assert(e_reader == e1 && is_creator2 == 0);
+
+    const char *hdr = "HTTP/1.0 404 Not Found\r\n\r\n";
+    assert(cache_entry_append(e1, hdr, strlen(hdr)) == 0);
+    cache_remove(c, e1);
+
+    // Новый клиент уже не находит e1 в таблице и создает новую запись e2
+    int is_creator3 = 0;
+    cache_entry_t *e2 = cache_get_or_create(c, "http://example.com/404", &is_creator3);
+    assert(e2 != NULL && is_creator3 == 1 && e2 != e1);
+
+    const char *body = "Page missing";
+    assert(cache_entry_append(e1, body, strlen(body)) == 0);
+    cache_entry_finish(e1, CACHE_COMPLETE);
+
+    char received[128];
+    size_t offset = 0;
+    while (1) {
+        ssize_t n = cache_entry_read(e_reader, offset, received + offset, sizeof(received) - 1 - offset);
+        assert(n >= 0);
+        if (n == 0) break;
+        offset += (size_t)n;
+    }
+    received[offset] = '\0';
+    assert(strcmp(received, "HTTP/1.0 404 Not Found\r\n\r\nPage missing") == 0);
+
+    cache_entry_release(e1);
+    cache_entry_release(e_reader);
+    cache_entry_finish(e2, CACHE_COMPLETE);
+    cache_entry_release(e2);
+    cache_destroy(c);
+    printf("  PASS\n");
+}
+
 int main(void) {
     test_basic();
     test_concurrent_streaming();
     test_error_status();
+    test_remove_while_reading();
     printf("All cache tests PASSED!\n");
     return 0;
 }
