@@ -1,17 +1,23 @@
-#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <unistd.h>
-#include <errno.h>
-#include <signal.h>
-#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/time.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <netdb.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "http_parser.h"
 #include "cache.h"
@@ -21,7 +27,8 @@
 #define MAX_RESP_HEADER_BUF 65536
 
 static cache_t *global_cache = NULL;
-static volatile sig_atomic_t keep_running = 1;
+static pthread_attr_t detached_attr;
+static int sig_pipe[2] = {-1, -1};
 
 static pthread_mutex_t active_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t active_cond = PTHREAD_COND_INITIALIZER;
@@ -42,17 +49,60 @@ static void active_thread_dec(void) {
     pthread_mutex_unlock(&active_mtx);
 }
 
-static void handle_shutdown_signal(int sig) {
-    (void)sig;
-    keep_running = 0;
+static void log_pthread_err(const char *msg, int errnum) {
+    char errbuf[128];
+    if (strerror_r(errnum, errbuf, sizeof(errbuf)) != 0) {
+        snprintf(errbuf, sizeof(errbuf), "error %d", errnum);
+    }
+    fprintf(stderr, "%s: %s\n", msg, errbuf);
+}
+
+static void *signal_thread(void *arg) {
+    sigset_t *set = (sigset_t *)arg;
+    int sig = 0;
+    if (sigwait(set, &sig) == 0) {
+        char byte = 'x';
+        ssize_t w;
+        do {
+            w = write(sig_pipe[1], &byte, 1);
+        } while (w < 0 && errno == EINTR);
+    }
+    return NULL;
 }
 
 static void set_socket_timeouts(int fd, int sec) {
     struct timeval tv;
     tv.tv_sec = sec;
     tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+        perror("setsockopt SO_RCVTIMEO");
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
+        perror("setsockopt SO_SNDTIMEO");
+    }
+}
+
+static int parse_content_length_val(const char *val, long long *out_len) {
+    if (!val || !out_len || !isdigit((unsigned char)val[0])) {
+        return -1;
+    }
+    errno = 0;
+    char *end = NULL;
+    long long cl = strtoll(val, &end, 10);
+    if (errno != 0 || end == val || cl < 0) {
+        return -1;
+    }
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+    if (*end != '\r' && *end != '\n' && *end != '\0') {
+        return -1;
+    }
+    if ((unsigned long long)cl > (unsigned long long)SIZE_MAX) {
+        return -1;
+    }
+    *out_len = cl;
+    return 0;
 }
 
 typedef struct {
@@ -84,7 +134,7 @@ static int connect_to_host(const char *host, int port) {
 
     struct addrinfo hints, *res = NULL, *rp;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
     int err = getaddrinfo(host, port_str, &hints, &res);
@@ -138,11 +188,21 @@ static void downloader_work(downloader_arg_t *dl) {
     free(dl->upstream_req);
     dl->upstream_req = NULL;
 
+    char *hdr_buf = malloc(MAX_RESP_HEADER_BUF);
+    if (!hdr_buf) {
+        close(server_fd);
+        cache_remove(global_cache, entry);
+        cache_entry_finish(entry, CACHE_ERROR);
+        cache_entry_release(entry);
+        free(dl);
+        return;
+    }
+
     char buffer[BUFFER_SIZE];
-    char hdr_buf[MAX_RESP_HEADER_BUF];
     size_t hdr_accum = 0;
     int status_checked = 0;
     int headers_parsed = 0;
+    int headers_too_large = 0;
     int is_cacheable = 1;
     int http_status = 0;
     long long content_length = -1;
@@ -162,8 +222,8 @@ static void downloader_work(downloader_arg_t *dl) {
             break;
         }
 
-        if (!headers_parsed && hdr_accum < sizeof(hdr_buf) - 1) {
-            size_t avail = sizeof(hdr_buf) - 1 - hdr_accum;
+        if (!headers_parsed && !headers_too_large && hdr_accum < MAX_RESP_HEADER_BUF - 1) {
+            size_t avail = (MAX_RESP_HEADER_BUF - 1) - hdr_accum;
             size_t copy_len = (size_t)n < avail ? (size_t)n : avail;
             memcpy(hdr_buf + hdr_accum, buffer, copy_len);
             hdr_accum += copy_len;
@@ -194,21 +254,35 @@ static void downloader_work(downloader_arg_t *dl) {
             if (hdr_end) {
                 headers_parsed = 1;
                 headers_len = (size_t)(hdr_end - hdr_buf) + sep_len;
-
-                char saved = *hdr_end;
                 *hdr_end = '\0';
-                char *cl_line = strcasestr(hdr_buf, "\nContent-Length:");
-                if (cl_line) {
-                    long long cl = -1;
-                    if (sscanf(cl_line + 1, "%*[^:]: %lld", &cl) == 1 && cl >= 0) {
-                        content_length = cl;
+
+                char *first_nl = strchr(hdr_buf, '\n');
+                if (first_nl) {
+                    const char *hdrs_only = first_nl + 1;
+                    if (find_http_header(hdrs_only, "Transfer-Encoding") != NULL) {
+                        is_cacheable = 0;
+                        cache_remove(global_cache, entry);
+                    }
+                    const char *cl_val = find_http_header(hdrs_only, "Content-Length");
+                    if (cl_val) {
+                        long long cl = -1;
+                        if (parse_content_length_val(cl_val, &cl) == 0) {
+                            content_length = cl;
+                        } else {
+                            is_cacheable = 0;
+                            cache_remove(global_cache, entry);
+                        }
                     }
                 }
-                *hdr_end = saved;
-            } else if (hdr_accum == sizeof(hdr_buf) - 1) {
+                free(hdr_buf);
+                hdr_buf = NULL;
+            } else if (hdr_accum == MAX_RESP_HEADER_BUF - 1) {
+                headers_too_large = 1;
                 status_checked = 1;
                 is_cacheable = 0;
                 cache_remove(global_cache, entry);
+                free(hdr_buf);
+                hdr_buf = NULL;
             }
         }
 
@@ -217,18 +291,27 @@ static void downloader_work(downloader_arg_t *dl) {
             break;
         }
         total_downloaded += (size_t)n;
+
+        // Если сервер пообещал Content-Length и уже прислал весь объём, не ждём таймаута закрытия
+        if (headers_parsed && content_length >= 0 &&
+            (total_downloaded - headers_len) >= (size_t)content_length) {
+            break;
+        }
     }
 
+    free(hdr_buf);
     close(server_fd);
 
-    if (total_downloaded == 0 || (!headers_parsed && hdr_accum < sizeof(hdr_buf) - 1)) {
-        final_status = CACHE_ERROR;
-    } else if (headers_parsed && content_length >= 0) {
-        size_t body_len = total_downloaded - headers_len;
-        if (body_len < (size_t)content_length) {
-            fprintf(stderr, "[Downloader] Premature EOF for %s: got %zu of %lld body bytes\n",
-                    entry->url, body_len, content_length);
+    if (final_status == CACHE_COMPLETE) {
+        if (total_downloaded == 0 || (!headers_parsed && !headers_too_large)) {
             final_status = CACHE_ERROR;
+        } else if (headers_parsed && content_length >= 0) {
+            size_t body_len = total_downloaded - headers_len;
+            if (body_len < (size_t)content_length) {
+                fprintf(stderr, "[Downloader] Premature EOF for %s: got %zu of %lld body bytes\n",
+                        entry->url, body_len, content_length);
+                final_status = CACHE_ERROR;
+            }
         }
     }
 
@@ -249,7 +332,6 @@ static void downloader_work(downloader_arg_t *dl) {
 
 // Отдельный поток-загрузчик: скачивает ответ с целевого сервера в запись кэша
 static void *downloader_thread(void *arg) {
-    pthread_detach(pthread_self());
     downloader_work((downloader_arg_t *)arg);
     active_thread_dec();
     return NULL;
@@ -274,7 +356,8 @@ static void client_work(int client_fd) {
     }
     free(req_buf);
 
-    if (strcasecmp(req.method, "GET") != 0) {
+    // По RFC 1945 HTTP-методы регистрозависимы
+    if (strcmp(req.method, "GET") != 0) {
         const char *not_impl = "HTTP/1.0 501 Not Implemented\r\nConnection: close\r\n\r\n";
         send_all(client_fd, not_impl, strlen(not_impl));
         free_http_request(&req);
@@ -306,26 +389,32 @@ static void client_work(int client_fd) {
             free(dl);
             cache_remove(global_cache, entry);
             cache_entry_finish(entry, CACHE_ERROR);
-        } else {
-            dl->entry = entry;
-            memcpy(dl->host, req.host, sizeof(dl->host));
-            dl->port = req.port;
-            dl->upstream_req = upstream_req;
+            cache_entry_release(entry);
+            free_http_request(&req);
+            const char *err_resp = "HTTP/1.0 500 Internal Server Error\r\nConnection: close\r\n\r\n";
+            send_all(client_fd, err_resp, strlen(err_resp));
+            return;
+        }
 
-            // Увеличиваем refcount для потока-загрузчика
-            cache_entry_acquire(entry);
-            active_thread_inc();
+        dl->entry = entry;
+        memcpy(dl->host, req.host, sizeof(dl->host));
+        dl->port = req.port;
+        dl->upstream_req = upstream_req;
 
-            pthread_t dl_tid;
-            if (pthread_create(&dl_tid, NULL, downloader_thread, dl) != 0) {
-                perror("pthread_create downloader");
-                active_thread_dec();
-                cache_remove(global_cache, entry);
-                cache_entry_finish(entry, CACHE_ERROR);
-                cache_entry_release(entry);
-                free(upstream_req);
-                free(dl);
-            }
+        // Увеличиваем refcount для потока-загрузчика
+        cache_entry_acquire(entry);
+        active_thread_inc();
+
+        pthread_t dl_tid;
+        int rc = pthread_create(&dl_tid, &detached_attr, downloader_thread, dl);
+        if (rc != 0) {
+            log_pthread_err("pthread_create downloader", rc);
+            active_thread_dec();
+            cache_remove(global_cache, entry);
+            cache_entry_finish(entry, CACHE_ERROR);
+            cache_entry_release(entry);
+            free(upstream_req);
+            free(dl);
         }
     }
     free_http_request(&req);
@@ -357,8 +446,6 @@ static void client_work(int client_fd) {
 
 // Поток обработки одного клиента (читает данные из кэша по мере их появления)
 static void *client_thread(void *arg) {
-    pthread_detach(pthread_self());
-
     int client_fd = *(int *)arg;
     free(arg);
 
@@ -369,29 +456,73 @@ static void *client_thread(void *arg) {
     return NULL;
 }
 
+static int set_nonblock_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+    int fdflags = fcntl(fd, F_GETFD, 0);
+    if (fdflags < 0 || fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC) < 0) return -1;
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     int port = 80;
     if (argc >= 2) {
-        port = atoi(argv[1]);
-        if (port <= 0 || port > 65535) {
-            fprintf(stderr, "Использование: %s [port]\n", argv[0]);
+        if (parse_port_str(argv[1], &port) != 0) {
+            fprintf(stderr, "Использование: %s [port (1..65535)]\n", argv[0]);
             return 1;
         }
     }
 
-    signal(SIGPIPE, SIG_IGN);
+    // Игнорируем SIGPIPE через sigaction
+    struct sigaction pipe_sa;
+    memset(&pipe_sa, 0, sizeof(pipe_sa));
+    pipe_sa.sa_handler = SIG_IGN;
+    sigemptyset(&pipe_sa.sa_mask);
+    if (sigaction(SIGPIPE, &pipe_sa, NULL) < 0) {
+        perror("sigaction SIGPIPE");
+        return 1;
+    }
 
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = handle_shutdown_signal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0; // без SA_RESTART, чтобы accept() прерывался с EINTR
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+    // Блокируем SIGINT и SIGTERM до создания рабочих потоков
+    sigset_t sigset;
+    sigemptyset(&sigset);
+    sigaddset(&sigset, SIGINT);
+    sigaddset(&sigset, SIGTERM);
+    int mask_rc = pthread_sigmask(SIG_BLOCK, &sigset, NULL);
+    if (mask_rc != 0) {
+        log_pthread_err("pthread_sigmask", mask_rc);
+        return 1;
+    }
+
+    if (pipe(sig_pipe) < 0 ||
+        set_nonblock_cloexec(sig_pipe[0]) < 0 ||
+        set_nonblock_cloexec(sig_pipe[1]) < 0) {
+        perror("pipe");
+        return 1;
+    }
+
+    int attr_rc = pthread_attr_init(&detached_attr);
+    if (attr_rc != 0) {
+        log_pthread_err("pthread_attr_init", attr_rc);
+        close(sig_pipe[0]);
+        close(sig_pipe[1]);
+        return 1;
+    }
+    attr_rc = pthread_attr_setdetachstate(&detached_attr, PTHREAD_CREATE_DETACHED);
+    if (attr_rc != 0) {
+        log_pthread_err("pthread_attr_setdetachstate", attr_rc);
+        pthread_attr_destroy(&detached_attr);
+        close(sig_pipe[0]);
+        close(sig_pipe[1]);
+        return 1;
+    }
 
     global_cache = cache_create();
     if (!global_cache) {
         fprintf(stderr, "Не удалось инициализировать кэш\n");
+        pthread_attr_destroy(&detached_attr);
+        close(sig_pipe[0]);
+        close(sig_pipe[1]);
         return 1;
     }
 
@@ -399,6 +530,9 @@ int main(int argc, char *argv[]) {
     if (listen_fd < 0) {
         perror("socket");
         cache_destroy(global_cache);
+        pthread_attr_destroy(&detached_attr);
+        close(sig_pipe[0]);
+        close(sig_pipe[1]);
         return 1;
     }
 
@@ -411,13 +545,16 @@ int main(int argc, char *argv[]) {
     memset(&server_addr, 0, sizeof(server_addr));
     server_addr.sin_family = AF_INET;
     server_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    server_addr.sin_port = htons(port);
+    server_addr.sin_port = htons((uint16_t)port);
 
     if (bind(listen_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
         perror("bind");
         fprintf(stderr, "[Error] Не удалось привязаться к порту %d (для порта 80 нужны права root и свободный порт; можно указать другой: %s 8080).\n", port, argv[0]);
         close(listen_fd);
         cache_destroy(global_cache);
+        pthread_attr_destroy(&detached_attr);
+        close(sig_pipe[0]);
+        close(sig_pipe[1]);
         return 1;
     }
 
@@ -425,6 +562,21 @@ int main(int argc, char *argv[]) {
         perror("listen");
         close(listen_fd);
         cache_destroy(global_cache);
+        pthread_attr_destroy(&detached_attr);
+        close(sig_pipe[0]);
+        close(sig_pipe[1]);
+        return 1;
+    }
+
+    pthread_t sig_tid;
+    int sig_rc = pthread_create(&sig_tid, NULL, signal_thread, &sigset);
+    if (sig_rc != 0) {
+        log_pthread_err("pthread_create signal_thread", sig_rc);
+        close(listen_fd);
+        cache_destroy(global_cache);
+        pthread_attr_destroy(&detached_attr);
+        close(sig_pipe[0]);
+        close(sig_pipe[1]);
         return 1;
     }
 
@@ -434,30 +586,68 @@ int main(int argc, char *argv[]) {
     printf("==========================================\n");
     fflush(stdout);
 
-    while (keep_running) {
-        struct sockaddr_in client_addr;
-        socklen_t client_len = sizeof(client_addr);
-        int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
-        if (client_fd < 0) {
+    struct pollfd pfds[2];
+    pfds[0].fd = listen_fd;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = sig_pipe[0];
+    pfds[1].events = POLLIN;
+
+    while (1) {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        int prc = poll(pfds, 2, -1);
+        if (prc < 0) {
             if (errno == EINTR) continue;
-            perror("accept");
-            continue;
+            perror("poll");
+            break;
         }
 
-        int *arg = malloc(sizeof(int));
-        if (!arg) {
-            close(client_fd);
-            continue;
+        if (pfds[1].revents & POLLIN) {
+            break; // получен SIGINT/SIGTERM
         }
-        *arg = client_fd;
 
-        active_thread_inc();
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, client_thread, arg) != 0) {
-            perror("pthread_create");
-            active_thread_dec();
-            free(arg);
-            close(client_fd);
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            break;
+        }
+
+        if (pfds[0].revents & POLLIN) {
+            struct sockaddr_in client_addr;
+            socklen_t client_len = sizeof(client_addr);
+            int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
+            if (client_fd < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    continue;
+                }
+                if (errno == EMFILE || errno == ENFILE) {
+                    perror("accept");
+                    struct timespec ts = {0, 50 * 1000 * 1000};
+                    nanosleep(&ts, NULL);
+                    continue;
+                }
+                if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK) {
+                    perror("accept");
+                    break;
+                }
+                perror("accept");
+                continue;
+            }
+
+            int *arg = malloc(sizeof(int));
+            if (!arg) {
+                close(client_fd);
+                continue;
+            }
+            *arg = client_fd;
+
+            active_thread_inc();
+            pthread_t tid;
+            int rc = pthread_create(&tid, &detached_attr, client_thread, arg);
+            if (rc != 0) {
+                log_pthread_err("pthread_create client_thread", rc);
+                active_thread_dec();
+                free(arg);
+                close(client_fd);
+            }
         }
     }
 
@@ -471,7 +661,12 @@ int main(int argc, char *argv[]) {
     }
     pthread_mutex_unlock(&active_mtx);
 
+    pthread_join(sig_tid, NULL);
+    close(sig_pipe[0]);
+    close(sig_pipe[1]);
+    pthread_attr_destroy(&detached_attr);
     cache_destroy(global_cache);
+
     printf("[Proxy] Сервер корректно остановлен.\n");
     return 0;
 }

@@ -1,9 +1,10 @@
+#define _POSIX_C_SOURCE 200809L
 #include "cache.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include <time.h>
 
 static void test_basic(void) {
     printf("[Test 1] Basic create, append, read, finish, release...\n");
@@ -48,8 +49,9 @@ typedef struct {
 static void *streaming_writer(void *arg) {
     cache_entry_t *e = (cache_entry_t *)arg;
     const char *chunks[] = {"CHUNK1-", "CHUNK2-", "CHUNK3-", "END"};
+    struct timespec ts = {0, 10 * 1000 * 1000};
     for (int i = 0; i < 4; i++) {
-        usleep(10000); // 10ms имитация сети
+        nanosleep(&ts, NULL); // 10ms имитация сети
         assert(cache_entry_append(e, chunks[i], strlen(chunks[i])) == 0);
     }
     cache_entry_finish(e, CACHE_COMPLETE);
@@ -92,13 +94,13 @@ static void test_concurrent_streaming(void) {
     pthread_t reader_tids[4];
     worker_arg_t args[4];
 
-    pthread_create(&writer_tid, NULL, streaming_writer, e);
+    assert(pthread_create(&writer_tid, NULL, streaming_writer, e) == 0);
     for (int i = 0; i < 4; i++) {
         memset(&args[i], 0, sizeof(args[i]));
         args[i].cache = c;
         args[i].url = url;
         args[i].id = i;
-        pthread_create(&reader_tids[i], NULL, streaming_reader, &args[i]);
+        assert(pthread_create(&reader_tids[i], NULL, streaming_reader, &args[i]) == 0);
     }
 
     pthread_join(writer_tid, NULL);
@@ -177,11 +179,34 @@ static void test_remove_while_reading(void) {
     printf("  PASS\n");
 }
 
+static void test_invalid_args(void) {
+    printf("[Test 5] Invalid arguments & boundary checks...\n");
+    int is_creator = 0;
+    assert(cache_get_or_create(NULL, "http://a", &is_creator) == NULL);
+
+    cache_t *c = cache_create();
+    assert(cache_get_or_create(c, NULL, &is_creator) == NULL);
+    assert(cache_get_or_create(c, "http://a", NULL) == NULL);
+
+    cache_entry_t *e = cache_get_or_create(c, "http://a", &is_creator);
+    assert(e != NULL);
+    char buf[8];
+    assert(cache_entry_read(e, 0, NULL, sizeof(buf)) == -1);
+    assert(cache_entry_read(e, 0, buf, 0) == -1);
+    assert(cache_entry_append(e, NULL, 10) == -1);
+
+    cache_entry_finish(e, CACHE_COMPLETE);
+    cache_entry_release(e);
+    cache_destroy(c);
+    printf("  PASS\n");
+}
+
 int main(void) {
     test_basic();
     test_concurrent_streaming();
     test_error_status();
     test_remove_while_reading();
+    test_invalid_args();
     printf("All cache tests PASSED!\n");
     return 0;
 }

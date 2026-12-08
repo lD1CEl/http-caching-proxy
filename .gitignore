@@ -1,7 +1,11 @@
 proxy
 test_cache
+test_parser
 proxy_asan
 test_cache_asan
+test_parser_asan
 proxy_tsan
 test_cache_tsan
+test_parser_tsan
 *.o
+*.d
