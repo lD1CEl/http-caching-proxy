@@ -1,5 +1,6 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -pthread -O2
+CFLAGS = -std=c11 -Wall -Wextra -pthread -O2
+
 TARGET = proxy
 SRCS = proxy.c http_parser.c cache.c
 OBJS = $(SRCS:.c=.o)
@@ -9,7 +10,7 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^
 
-%.o: %.c
+%.o: %.c http_parser.h cache.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

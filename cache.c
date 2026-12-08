@@ -1,5 +1,7 @@
-#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
 #include "cache.h"
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,7 +12,7 @@ static unsigned long hash_url(const char *str) {
     unsigned long hash = 5381;
     int c;
     while ((c = (unsigned char)*str++)) {
-        hash = ((hash << 5) + hash) + c;
+        hash = ((hash << 5) + hash) + (unsigned long)c;
     }
     return hash % HASH_BUCKETS;
 }
@@ -19,7 +21,13 @@ cache_t *cache_create(void) {
     cache_t *cache = calloc(1, sizeof(cache_t));
     if (!cache) return NULL;
     for (int i = 0; i < HASH_BUCKETS; i++) {
-        pthread_mutex_init(&cache->locks[i], NULL);
+        if (pthread_mutex_init(&cache->locks[i], NULL) != 0) {
+            for (int j = 0; j < i; j++) {
+                pthread_mutex_destroy(&cache->locks[j]);
+            }
+            free(cache);
+            return NULL;
+        }
     }
     return cache;
 }
@@ -55,17 +63,31 @@ static cache_entry_t *entry_create(const char *url) {
         return NULL;
     }
 
+    if (pthread_mutex_init(&entry->mutex, NULL) != 0) {
+        free(entry->url);
+        free(entry->data);
+        free(entry);
+        return NULL;
+    }
+    if (pthread_cond_init(&entry->cond, NULL) != 0) {
+        pthread_mutex_destroy(&entry->mutex);
+        free(entry->url);
+        free(entry->data);
+        free(entry);
+        return NULL;
+    }
+
     entry->size = 0;
     entry->capacity = INITIAL_ENTRY_CAPACITY;
     entry->status = CACHE_DOWNLOADING;
     entry->refcount = 2; // 1 для кэша + 1 для создателя
-    pthread_mutex_init(&entry->mutex, NULL);
-    pthread_cond_init(&entry->cond, NULL);
     entry->next = NULL;
     return entry;
 }
 
 cache_entry_t *cache_get_or_create(cache_t *cache, const char *url, int *is_creator) {
+    if (!cache || !url || !is_creator) return NULL;
+
     unsigned long idx = hash_url(url);
     pthread_mutex_lock(&cache->locks[idx]);
 
@@ -144,13 +166,28 @@ void cache_entry_acquire(cache_entry_t *entry) {
 }
 
 int cache_entry_append(cache_entry_t *entry, const char *buf, size_t len) {
-    if (!entry || len == 0) return 0;
+    if (!entry) return -1;
+    if (len == 0) return 0;
+    if (!buf) return -1;
 
     pthread_mutex_lock(&entry->mutex);
-    if (entry->size + len > entry->capacity) {
-        size_t new_cap = entry->capacity * 2;
-        while (new_cap < entry->size + len) {
+    if (len > SIZE_MAX - entry->size || entry->size + len > MAX_CACHE_ENTRY_SIZE) {
+        pthread_mutex_unlock(&entry->mutex);
+        return -1;
+    }
+
+    size_t needed = entry->size + len;
+    if (needed > entry->capacity) {
+        size_t new_cap = entry->capacity;
+        while (new_cap < needed) {
+            if (new_cap > SIZE_MAX / 2) {
+                new_cap = needed;
+                break;
+            }
             new_cap *= 2;
+        }
+        if (new_cap > MAX_CACHE_ENTRY_SIZE) {
+            new_cap = MAX_CACHE_ENTRY_SIZE;
         }
         char *new_data = realloc(entry->data, new_cap);
         if (!new_data) {
@@ -177,7 +214,7 @@ void cache_entry_finish(cache_entry_t *entry, cache_status_t final_status) {
 }
 
 ssize_t cache_entry_read(cache_entry_t *entry, size_t offset, char *out_buf, size_t max_len) {
-    if (!entry) return -1;
+    if (!entry || !out_buf || max_len == 0) return -1;
 
     pthread_mutex_lock(&entry->mutex);
     while (offset >= entry->size && entry->status == CACHE_DOWNLOADING) {
@@ -187,6 +224,9 @@ ssize_t cache_entry_read(cache_entry_t *entry, size_t offset, char *out_buf, siz
     if (offset < entry->size) {
         size_t avail = entry->size - offset;
         size_t to_copy = avail < max_len ? avail : max_len;
+        if (to_copy > (size_t)SSIZE_MAX) {
+            to_copy = (size_t)SSIZE_MAX;
+        }
         memcpy(out_buf, entry->data + offset, to_copy);
         pthread_mutex_unlock(&entry->mutex);
         return (ssize_t)to_copy;

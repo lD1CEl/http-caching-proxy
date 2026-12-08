@@ -5,6 +5,9 @@
 #include <sys/types.h>
 #include <pthread.h>
 
+#define HASH_BUCKETS 256
+#define MAX_CACHE_ENTRY_SIZE (64 * 1024 * 1024)
+
 typedef enum {
     CACHE_DOWNLOADING,
     CACHE_COMPLETE,
@@ -22,8 +25,6 @@ typedef struct cache_entry {
     pthread_cond_t cond;
     struct cache_entry *next;
 } cache_entry_t;
-
-#define HASH_BUCKETS 256
 
 typedef struct {
     cache_entry_t *buckets[HASH_BUCKETS];
