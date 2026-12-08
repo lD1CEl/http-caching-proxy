@@ -1,3 +1,7 @@
 proxy
-*.o
 test_cache
+proxy_asan
+test_cache_asan
+proxy_tsan
+test_cache_tsan
+*.o

@@ -370,7 +370,7 @@ static void *client_thread(void *arg) {
 }
 
 int main(int argc, char *argv[]) {
-    int port = 8080;
+    int port = 80;
     if (argc >= 2) {
         port = atoi(argv[1]);
         if (port <= 0 || port > 65535) {
@@ -415,7 +415,7 @@ int main(int argc, char *argv[]) {
 
     if (bind(listen_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
         perror("bind");
-        fprintf(stderr, "[Error] Не удалось привязаться к порту %d.\n", port);
+        fprintf(stderr, "[Error] Не удалось привязаться к порту %d (для порта 80 нужны права root и свободный порт; можно указать другой: %s 8080).\n", port, argv[0]);
         close(listen_fd);
         cache_destroy(global_cache);
         return 1;
