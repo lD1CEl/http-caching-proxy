@@ -180,7 +180,7 @@ int parse_http_request(const char *buf, size_t len, http_request_t *req) {
             host_end = question;
         }
 
-        char hostport[sizeof(req->host)];
+        char hostport[sizeof(req->host) + 6];
         if (host_end) {
             size_t hp_len = (size_t)(host_end - p);
             if (hp_len == 0 || hp_len >= sizeof(hostport)) goto fail;
@@ -223,10 +223,10 @@ int parse_http_request(const char *buf, size_t len, http_request_t *req) {
         while (hend > hval && (hend[-1] == ' ' || hend[-1] == '\t')) {
             hend--;
         }
+        char hostport[sizeof(req->host) + 6];
         size_t hlen = (size_t)(hend - hval);
-        if (hlen == 0 || hlen >= sizeof(req->host)) goto fail;
+        if (hlen == 0 || hlen >= sizeof(hostport)) goto fail;
 
-        char hostport[sizeof(req->host)];
         memcpy(hostport, hval, hlen);
         hostport[hlen] = '\0';
 
@@ -235,7 +235,7 @@ int parse_http_request(const char *buf, size_t len, http_request_t *req) {
             *colon = '\0';
             if (parse_port_str(colon + 1, &req->port) != 0) goto fail;
         }
-        if (strlen(hostport) == 0) goto fail;
+        if (strlen(hostport) == 0 || strlen(hostport) >= sizeof(req->host)) goto fail;
         memcpy(req->host, hostport, strlen(hostport) + 1);
     } else {
         // Неподдерживаемая схема (https:// и т.п.) или невалидный URI
